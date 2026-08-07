@@ -1,15 +1,79 @@
-from datetime import datetime, timedelta
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from time import sleep
 from typing import Dict, List, Optional, Tuple
 
 from github import Github
-from github.GithubException import RateLimitExceededException
-from github.Issue import Issue
-from github.IssueEvent import IssueEvent
-from github.Label import Label
+from github.GithubException import GithubException
 from plotly import graph_objects as go
 from progress.bar import Bar
+
+# GraphQL timeline event types that actually affect MSC state (see
+# _get_msc_state_at_time). UnlabeledEvent is fetched by neither query since
+# the REST version never used its label either, so it never affected state.
+_ISSUE_TIMELINE_QUERY = """
+query($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    issues(first: 50, after: $cursor, labels: ["proposal"], orderBy: {field: CREATED_AT, direction: ASC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        createdAt
+        timelineItems(first: 250, itemTypes: [LABELED_EVENT, CLOSED_EVENT, REOPENED_EVENT]) {
+          nodes {
+            __typename
+            ... on LabeledEvent { createdAt label { name } }
+            ... on ClosedEvent { createdAt }
+            ... on ReopenedEvent { createdAt }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+_PULL_REQUEST_TIMELINE_QUERY = """
+query($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(first: 50, after: $cursor, labels: ["proposal"], orderBy: {field: CREATED_AT, direction: ASC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        createdAt
+        timelineItems(first: 250, itemTypes: [LABELED_EVENT, CLOSED_EVENT, REOPENED_EVENT, MERGED_EVENT]) {
+          nodes {
+            __typename
+            ... on LabeledEvent { createdAt label { name } }
+            ... on ClosedEvent { createdAt }
+            ... on ReopenedEvent { createdAt }
+            ... on MergedEvent { createdAt }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+_GRAPHQL_TYPENAME_TO_EVENT = {
+    "LabeledEvent": "labeled",
+    "ClosedEvent": "closed",
+    "ReopenedEvent": "reopened",
+    "MergedEvent": "merged",
+}
+
+
+def _parse_graphql_datetime(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+@dataclass
+class _MSC:
+    """A minimal stand-in for a PyGithub Issue, holding only what the chart needs."""
+
+    created_at: datetime
+    is_pull_request: bool
+    events: List[Tuple[str, datetime, Optional[str]]] = field(default_factory=list)
 
 
 class ChartType(Enum):
@@ -53,7 +117,10 @@ class MSCChart(object):
             )
 
         # Create a Github instance. The token only needs read:public_repo
-        self.repository = g.get_repo("matrix-org/matrix-doc")
+        self._owner = "matrix-org"
+        self._name = "matrix-spec-proposals"
+        self._requester = g.requester
+        self.repository = g.get_repo(f"{self._owner}/{self._name}")
 
     def generate(self, type: ChartType, filepath: str):
         """Generate the chart
@@ -68,25 +135,77 @@ class MSCChart(object):
         elif type == ChartType.STACKED_AREA:
             self._generate_stacked_area_chart(filepath)
 
+    def _fetch_mscs_via_graphql(
+        self, query: str, connection_name: str, is_pull_request: bool
+    ) -> List[_MSC]:
+        """Paginates a GraphQL issues/pullRequests connection, pulling each node's
+        timeline events in the same request instead of one REST call per MSC."""
+        mscs = []
+        cursor = None
+        while True:
+            try:
+                _, response = self._requester.graphql_query(
+                    query,
+                    {"owner": self._owner, "name": self._name, "cursor": cursor},
+                )
+            except GithubException as e:
+                if e.status == 403:
+                    if self.print_progress:
+                        print("\nHit Ratelimit. Waiting 1 minute...")
+                    sleep(60)
+                    continue
+                raise
+
+            connection = response["data"]["repository"][connection_name]
+            for node in connection["nodes"]:
+                events = [
+                    (
+                        _GRAPHQL_TYPENAME_TO_EVENT[item["__typename"]],
+                        _parse_graphql_datetime(item["createdAt"]),
+                        item.get("label", {}).get("name"),
+                    )
+                    for item in node["timelineItems"]["nodes"]
+                ]
+                mscs.append(
+                    _MSC(
+                        created_at=_parse_graphql_datetime(node["createdAt"]),
+                        is_pull_request=is_pull_request,
+                        events=events,
+                    )
+                )
+
+            page_info = connection["pageInfo"]
+            if not page_info["hasNextPage"]:
+                return mscs
+            cursor = page_info["endCursor"]
+
     def _generate_stacked_area_chart(self, filepath: str):
         """Generates a historical stacked area chart of msc status"""
 
-        # Get time of the earliest issue
-        mscs = list(
-            self.repository.get_issues(
-                sort="created", state="all", direction="asc", labels=["proposal"],
-            )
+        bar = Bar("Grabbing MSCs and their events via GraphQL...", max=2)
+        mscs = self._fetch_mscs_via_graphql(
+            _ISSUE_TIMELINE_QUERY, "issues", is_pull_request=False
         )
+        bar.next()
+        mscs += self._fetch_mscs_via_graphql(
+            _PULL_REQUEST_TIMELINE_QUERY, "pullRequests", is_pull_request=True
+        )
+        bar.next()
+        bar.finish()
+        mscs.sort(key=lambda msc: msc.created_at)
+
+        if self.print_progress:
+            print("Got", sum(len(msc.events) for msc in mscs), "total events")
 
         # There are some MSCs that date all the way back to 2014. These skew the chart a bit,
         # so lop those off
-        outlier_threshold = datetime.fromisoformat("2018-04-29T00:00:00")
+        outlier_threshold = datetime.fromisoformat("2018-04-29T00:00:00Z")
 
         # Generate list of weeks since the first msc
         weeks = []
         t = mscs[0].created_at
 
-        while t < datetime.now():
+        while t < datetime.now(timezone.utc):
             if t > outlier_threshold:
                 # Add t to our list of weeks
                 weeks.append(t)
@@ -95,47 +214,7 @@ class MSCChart(object):
             t = t + timedelta(weeks=1)
 
         # And calculate it for today
-        weeks.append(datetime.now())
-
-        # Extract MSC event data beforehand so we don't do so again every week
-        msc_events = []
-
-        bar = Bar("Grabbing list of events for each MSC...", max=len(mscs))
-        for msc in mscs:
-            # TODO: We could theoretically optimize this by saving a list of events per
-            # MSC in a DB between runs. If the count of events for a given MSC number
-            # hasn't changed, then don't update the events
-            # This would prevent us from needing to fetch the label for each event
-
-            # Also try the GraphQL API
-
-            # Loop until we succeeded in getting the events for this MSC
-            while True:
-                try:
-                    # Pre-request the event labels. This apparently takes another API call
-                    event_label_tuples = []
-                    for event in msc.get_events():
-                        event_label_tuples.append(
-                            (event, event.label if event.event == "labeled" else None)
-                        )
-
-                    # Events retrieved, break out of the inner loop
-                    msc_events.append(event_label_tuples)
-                    break
-                except RateLimitExceededException:
-                    # Wait a bit and retry
-                    if self.print_progress:
-                        print("\nHit Ratelimit. Waiting 1 minute...")
-                    sleep(60)
-
-            if self.print_progress:
-                bar.next()
-
-        if self.print_progress:
-            bar.finish()
-
-        if self.print_progress:
-            print("Got", sum((len(events) for events in msc_events)), "total events")
+        weeks.append(datetime.now(timezone.utc))
 
         # Get the count of each MSC type at a given week
         new_mscs = []
@@ -149,8 +228,10 @@ class MSCChart(object):
             fcp_msc_count = 0
             closed_msc_count = 0
             merged_msc_count = 0
-            for index, msc in enumerate(mscs):
-                msc_state = self._get_msc_state_at_time(msc, msc_events[index], week)
+            for msc in mscs:
+                msc_state = self._get_msc_state_at_time(
+                    msc.is_pull_request, msc.events, week
+                )
 
                 if msc_state == MSCState.NEW:
                     new_msc_count += 1
@@ -235,18 +316,17 @@ class MSCChart(object):
 
     def _get_msc_state_at_time(
         self,
-        msc: Issue,
-        msc_events: List[Tuple[IssueEvent, Optional[Label]]],
+        is_pull_request: bool,
+        msc_events: List[Tuple[str, datetime, Optional[str]]],
         dt: datetime,
     ) -> MSCState:
         """Given a datetime, get the state of an MSC at that time
 
         Args:
-            msc: The MSC to target,
-            msc_events: A cached List of github issue events to process, as well as cached label
-                information if the issue event relates to labels. We cache all this information
-                up front as pass it is as otherwise we'd have to do separate API requests for
-                each of them.
+            is_pull_request: Whether the MSC is filed as a pull request rather than
+                a plain issue.
+            msc_events: A cached list of (event_type, created_at, label_name) tuples
+                fetched via GraphQL, sorted chronologically.
             dt: The threshold at which to stop processing issue events, thus giving you the
                 state of an MSC at this given time.
         """
@@ -267,15 +347,13 @@ class MSCChart(object):
         is_closed = False
         has_label_merged = False
         rejected_or_abandoned = False
-        for event, label in msc_events:
-            if event.created_at > dt:
+        for event_type, created_at, label_name in msc_events:
+            if created_at > dt:
                 # We've reached our datetime threshold
                 break
 
             # Classify the event
-            if label:
-                label_name = label.name
-
+            if label_name:
                 # This is a label event
                 if label_name == "proposal":
                     update_state(MSCState.NEW)
@@ -302,13 +380,13 @@ class MSCChart(object):
                     finished_fcp = True
                 elif label_name == "abandoned" or label_name == "rejected":
                     update_state(MSCState.CLOSED)
-            elif event.event == "reopened":
+            elif event_type == "reopened":
                 # TODO: What does mscbot-python do in this case? New or previous state?
                 update_state(state["prev_state"])
                 is_closed = False
-            elif event.event == "closed":
+            elif event_type == "closed":
                 # The MSC was closed
-                if msc.pull_request:
+                if is_pull_request:
                     if state != MSCState.MERGED:
                         update_state(MSCState.CLOSED)
                 # Issues that are closed count as closed MSCs
@@ -317,7 +395,7 @@ class MSCChart(object):
                         update_state(MSCState.MERGED)
                     else:
                         update_state(MSCState.CLOSED)
-            elif event.event == "merged":
+            elif event_type == "merged":
                 # The MSC was merged
                 if finished_fcp:
                     update_state(MSCState.MERGED)
