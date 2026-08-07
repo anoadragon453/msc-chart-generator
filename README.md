@@ -23,13 +23,6 @@ with:
 pip install msc-chart-generator
 ```
 
-You'll also need to install some nodejs dependencies into your environment
-as well. These are necessary for being able to export chart images.
-
-```sh
-npm install -g electron@6.1.4 orca
-```
-
 ## Quickstart
 
 Create a `MSCChart` object providing a github access token:

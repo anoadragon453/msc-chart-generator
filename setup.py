@@ -10,7 +10,8 @@ setup(
     packages=find_packages(exclude=["tests", "tests.*"]),
     install_requires=[
         "PyGithub>=1.51",
-        "plotly>=4.7.1",
+        "plotly>=5.0.0",
+        "kaleido",
         "pandas>=1.0.3",
         "psutil>=5.7.0",
         "progress>=1.5",
