@@ -53,7 +53,7 @@ class MSCChart(object):
             )
 
         # Create a Github instance. The token only needs read:public_repo
-        self.repository = g.get_repo("matrix-org/matrix-doc")
+        self.repository = g.get_repo("matrix-org/matrix-spec-proposals")
 
     def generate(self, type: ChartType, filepath: str):
         """Generate the chart
