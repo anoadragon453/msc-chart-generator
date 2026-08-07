@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from time import sleep
 from typing import Dict, List, Optional, Tuple
@@ -80,13 +80,13 @@ class MSCChart(object):
 
         # There are some MSCs that date all the way back to 2014. These skew the chart a bit,
         # so lop those off
-        outlier_threshold = datetime.fromisoformat("2018-04-29T00:00:00")
+        outlier_threshold = datetime.fromisoformat("2018-04-29T00:00:00Z")
 
         # Generate list of weeks since the first msc
         weeks = []
         t = mscs[0].created_at
 
-        while t < datetime.now():
+        while t < datetime.now(timezone.utc):
             if t > outlier_threshold:
                 # Add t to our list of weeks
                 weeks.append(t)
@@ -95,7 +95,7 @@ class MSCChart(object):
             t = t + timedelta(weeks=1)
 
         # And calculate it for today
-        weeks.append(datetime.now())
+        weeks.append(datetime.now(timezone.utc))
 
         # Extract MSC event data beforehand so we don't do so again every week
         msc_events = []
