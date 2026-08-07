@@ -80,7 +80,7 @@ class MSCChart(object):
 
         # There are some MSCs that date all the way back to 2014. These skew the chart a bit,
         # so lop those off
-        outlier_threshold = datetime.fromisoformat("2018-04-29T00:00:00").replace(tzinfo=timezone.utc)
+        outlier_threshold = datetime.fromisoformat("2018-04-29T00:00:00Z")
 
         # Generate list of weeks since the first msc
         weeks = []
